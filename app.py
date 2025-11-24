@@ -4,10 +4,19 @@ from supabase import create_client, Client
 import os
 
 # --- Configuration & Credentials ---
-# Hardcoding credentials as requested
-SUPABASE_URL = "https://wftvwtgedvxjtwtycktt.supabase.co"
-SUPABASE_KEY = "sb_secret_CJ6wyJPGPHJ8VJmnbt79TQ_B-GV1kZW"
-GOOGLE_API_KEY = "AIzaSyDQgt86nnND9fESWLI3KK5GuwYKP0DlgLU"
+# Access credentials securely from Streamlit secrets
+# For local dev, these are in .streamlit/secrets.toml
+# For deployment, add them to the platform's secrets manager
+try:
+    SUPABASE_URL = st.secrets["SUPABASE_URL"]
+    SUPABASE_KEY = st.secrets["SUPABASE_KEY"]
+    GOOGLE_API_KEY = st.secrets["GOOGLE_API_KEY"]
+except FileNotFoundError:
+    st.error("Secrets file not found. Please create .streamlit/secrets.toml")
+    st.stop()
+except KeyError as e:
+    st.error(f"Missing secret: {e}")
+    st.stop()
 
 # --- Initialization ---
 @st.cache_resource
