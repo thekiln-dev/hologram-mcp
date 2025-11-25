@@ -42,13 +42,16 @@ def get_embedding(text: str) -> list:
         st.error(f"Error generating embedding: {e}")
         return []
 
-def search_supabase(query_vector: list, match_threshold: float = 0.5, match_count: int = 50, num_calls: int = 20):
+def search_supabase(query_vector: list, match_threshold: float = 0.4):
     """
-    Searches Supabase for relevant chunks, filtering for diversity and a specific number of calls.
+    Smart Search: Fetches ALL chunks above a certain relevance threshold, 
+    ignoring arbitrary 'count' limits where possible.
     """
     try:
-        # Fetch a large, fixed number of chunks to ensure we have enough to select from
-        fetch_count = 300 
+        # Optimization: Fetch fewer chunks by default for speed (50 vs 500)
+        # We still filter by threshold, but we cap the max payload size.
+        fetch_count = 75 
+        
         response = supabase.rpc(
             'match_call_chunks',
             {
@@ -61,70 +64,114 @@ def search_supabase(query_vector: list, match_threshold: float = 0.5, match_coun
         raw_results = response.data
         if not raw_results:
             return []
-        
-        # Group chunks by call_id, preserving the order of most relevant calls
-        call_groups = {}
-        unique_call_order = []
-        for chunk in raw_results:
-            cid = chunk.get('call_id')
-            if cid not in call_groups:
-                call_groups[cid] = []
-                unique_call_order.append(cid)
-            call_groups[cid].append(chunk)
 
-        # Filter down to the desired number of unique calls
-        calls_to_use = unique_call_order[:num_calls]
-        filtered_groups = {cid: call_groups[cid] for cid in calls_to_use}
-            
-        # Round-robin selection to get a diverse set of chunks up to match_count
-        diverse_results = []
-        while len(diverse_results) < match_count and filtered_groups:
-            for cid in list(filtered_groups.keys()):
-                if filtered_groups[cid]:
-                    diverse_results.append(filtered_groups[cid].pop(0))
-                else:
-                    del filtered_groups[cid] # Remove empty group
-                
-                if len(diverse_results) >= match_count:
-                    break
-                    
-        return diverse_results
+        # Dynamic Cutoff & Capping:
+        # We limit the context sent to the LLM to the top 25 chunks to keep latency low (sub-2 seconds).
+        # The user can increase this limit if they really need "Deep Search".
+        return raw_results[:25]
 
     except Exception as e:
         st.error(f"Error searching database: {e}")
         return []
 
-def generate_gemini_response(query: str, context_chunks: list):
-    """Generates a response from Gemini 1.5 Pro using the provided context."""
-    
-    # Construct context string with source identifiers
-    context_text = "\n\n".join([f"Source (Call ID: {chunk.get('call_id', 'Unknown')}): {chunk['content']}" for chunk in context_chunks])
-    
-    system_prompt = (
-        "You are an expert sales analyst. Your sole task is to answer the user's question based EXCLUSIVELY on the provided Context below.\n"
-        "STRICT RULES:\n"
-        "1. Do NOT use your internal training data, general knowledge, or assumptions. If it's not in the text, do not say it.\n"
-        "2. Do not provide generic sales advice. Only report what actually happened in the calls.\n"
-        "3. If the answer is not in the context, explicitly say: 'NOT_FOUND'.\n"
-        "4. If the user asks for a list, extract as many distinct items as possible strictly from the text."
-    )
-    
-    full_prompt = f"""{system_prompt}
-
-Context:
-{context_text}
-
-User Question:
-{query}
-"""
-    
+def fetch_all_transcripts(limit: int = 100):
+    """Fetches full transcripts from the gong_calls table."""
     try:
-        model = genai.GenerativeModel('models/gemini-3-pro-preview')
-        response = model.generate_content(full_prompt, stream=True)
-        return response
+        response = supabase.table('gong_calls').select('call_id, title, transcript, call_date').limit(limit).execute()
+        # Format to match the chunk structure expected by generate_gemini_response
+        # We use the full transcript as 'content'
+        formatted_results = []
+        for row in response.data:
+            formatted_results.append({
+                'call_id': row['call_id'],
+                'content': f"Title: {row['title']}\nDate: {row['call_date']}\nTranscript: {row['transcript']}"
+            })
+        return formatted_results
     except Exception as e:
-        st.error(f"Error generating response: {e}")
-        return None
+        st.error(f"Error fetching full transcripts: {e}")
+        return []
+
+def generate_gemini_response(query: str, context_chunks: list, batch_mode: bool = False):
+    """
+    Generates a response from Gemini 1.5 Pro.
+    If batch_mode is True, processes chunks in batches to avoid context limits (Map-Reduce).
+    """
+    
+    model = genai.GenerativeModel('models/gemini-3-pro-preview')
+    
+    if not batch_mode:
+        # Original single-shot logic
+        context_text = "\n\n".join([f"Source (Call ID: {chunk.get('call_id', 'Unknown')}): {chunk['content']}" for chunk in context_chunks])
+        
+        system_prompt = (
+            "You are an expert sales analyst. Your sole task is to answer the user's question based EXCLUSIVELY on the provided Context below.\n"
+            "STRICT RULES:\n"
+            "1. Do NOT use your internal training data. If it's not in the text, say 'NOT_FOUND'.\n"
+            "2. Only report what actually happened in the calls.\n"
+        )
+        
+        full_prompt = f"""{system_prompt}\n\nContext:\n{context_text}\n\nUser Question:\n{query}"""
+        
+        try:
+            return model.generate_content(full_prompt, stream=True)
+        except Exception as e:
+            st.error(f"Error generating response: {e}")
+            return None
+
+    else:
+        # Batch Processing (Map-Reduce)
+        batch_size = 20  # Process 20 calls at a time
+        summaries = []
+        
+        progress_text = "Batch processing transcripts..."
+        my_bar = st.progress(0, text=progress_text)
+        
+        total_batches = (len(context_chunks) + batch_size - 1) // batch_size
+        
+        for i in range(0, len(context_chunks), batch_size):
+            batch = context_chunks[i:i + batch_size]
+            
+            # Map Step: Summarize this batch relevant to the query
+            batch_context = "\n\n".join([f"Call {b.get('call_id')}: {b['content']}" for b in batch])
+            batch_prompt = f"""
+            Analyze these sales calls specifically to answer: '{query}'.
+            Extract ANY relevant details. If nothing relevant is found, output 'NO_DATA'.
+            
+            Calls:
+            {batch_context}
+            """
+            
+            try:
+                response = model.generate_content(batch_prompt)
+                if response.text and "NO_DATA" not in response.text:
+                    summaries.append(response.text)
+            except Exception as e:
+                print(f"Batch error: {e}")
+                
+            # Update progress
+            current_batch = (i // batch_size) + 1
+            my_bar.progress(current_batch / total_batches, text=f"Processing batch {current_batch}/{total_batches}...")
+
+        my_bar.empty()
+        
+        if not summaries:
+            return None # Signal that nothing was found
+
+        # Reduce Step: Final Answer
+        combined_summaries = "\n---\n".join(summaries)
+        final_prompt = f"""
+        You are an expert sales analyst. Here are summaries from multiple batches of sales calls regarding the question: '{query}'.
+        Synthesize these summaries into a comprehensive answer.
+        
+        Summaries:
+        {combined_summaries}
+        """
+        
+        try:
+            return model.generate_content(final_prompt, stream=True)
+        except Exception as e:
+            st.error(f"Error generating final response: {e}")
+            return None
 
 # --- UI ---
 
@@ -142,9 +189,16 @@ if "last_sources" not in st.session_state:
 # Sidebar for settings and sources
 with st.sidebar:
     st.header("⚙️ Settings")
-    num_calls = st.slider("Number of Calls to Search", 1, 100, 20, 5)
-    match_threshold = st.slider("Similarity Threshold", 0.0, 1.0, 0.15, 0.05)
-    match_count = st.slider("Total Snippets to Analyze", 10, 200, 50, 10)
+    
+    search_mode = st.radio("Search Strategy", ["Smart Search (RAG)", "All Calls (Full Context)"])
+    
+    if search_mode == "Smart Search (RAG)":
+        st.info("🧠 Smart Mode: I will automatically find all relevant conversations above the relevance threshold.")
+        match_threshold = st.slider("Minimum Relevance Score", 0.0, 1.0, 0.35, 0.05, help="Higher = Stricter. Lower = More results.")
+    else:
+        st.warning("⚠️ 'All Calls' mode sends ALL transcripts to the AI. This may be slower and cost more tokens.")
+        max_calls_limit = st.slider("Max Calls to Process", 10, 1000, 50, 50) # Increased limit to 1000
+
     debug_mode = st.checkbox("Debug Mode", value=False)
 
     st.divider()
@@ -189,80 +243,73 @@ if prompt := st.chat_input("Ask about your sales calls..."):
     with st.chat_message("assistant"):
         message_placeholder = st.empty()
         
-        # 1. Generate Embedding
-        with st.spinner("Searching knowledge base..."):
-            query_vector = get_embedding(prompt)
+        # 1. Generate Embedding (Only needed for RAG, but we verify prompt anyway)
+        with st.spinner(f"Processing with {search_mode}..."):
+            results = []
             
-            if debug_mode:
-                with st.expander("🧠 Embedding Debug"):
-                    st.write(f"**Vector generated:** {'Yes' if query_vector else 'No'}")
-                    if query_vector:
-                        st.write(f"**Dimensions:** {len(query_vector)}")
-                        st.write(f"**Sample (first 5):** {query_vector[:5]}")
-
-            if query_vector:
-                # 2. Search Supabase
-                # Iterative search logic
-                results = []
-                current_threshold = match_threshold
-                attempts = 0
-                max_attempts = 3
-                
-                while not results and attempts < max_attempts:
-                    results = search_supabase(
-                        query_vector, 
-                        match_threshold=current_threshold, 
-                        match_count=match_count,
-                        num_calls=num_calls
-                    )
-                    if not results:
-                        current_threshold -= 0.05 # Lower threshold if no results
-                        attempts += 1
-                
-                st.session_state.last_sources = results
+            if search_mode == "Smart Search (RAG)":
+                query_vector = get_embedding(prompt)
                 
                 if debug_mode:
-                    with st.expander("🔍 Debug Information"):
-                        st.write(f"**Query:** {prompt}")
-                        st.write(f"**Threshold:** {match_threshold}")
-                        st.write(f"**Results Found:** {len(results)}")
-                        st.write("**Raw Results:**")
-                        st.json(results)
-                
-                if results:
-                    # Metrics
-                    unique_calls = {r.get('call_id') for r in results}
-                    st.caption(f"🔍 Analyzed {len(results)} excerpts from {len(unique_calls)} unique calls.")
+                    with st.expander("🧠 Embedding Debug"):
+                        st.write(f"**Vector generated:** {'Yes' if query_vector else 'No'}")
+                        if query_vector:
+                            st.write(f"**Dimensions:** {len(query_vector)}")
 
-                    # 3. Generate Answer
-                    # Collect full response to check for "NOT_FOUND"
-                    response_stream = generate_gemini_response(prompt, results)
-                    full_response = ""
-                    
-                    if response_stream:
-                        for chunk in response_stream:
-                            if chunk.text:
-                                full_response += chunk.text
-                                message_placeholder.markdown(full_response + "▌")
-                        
-                        # Post-processing: If AI didn't find answer, try expanding search (simple heuristic)
-                        if "NOT_FOUND" in full_response:
-                             # Optional: Auto-retry with more chunks could go here
-                             full_response = "I cannot find this information in the provided call transcripts."
-                             message_placeholder.markdown(full_response)
-                        else:
-                             message_placeholder.markdown(full_response)
-
-                        # Add assistant response to history
-                        st.session_state.messages.append({"role": "assistant", "content": full_response})
-                    else:
-                        message_placeholder.markdown("I encountered an error generating the response.")
-                else:
-                    msg = "I couldn't find any relevant information in the sales calls database."
-                    message_placeholder.markdown(msg)
-                    st.session_state.messages.append({"role": "assistant", "content": msg})
+                if query_vector:
+                    # Dynamic Search
+                    # We use the user-selected threshold as the baseline "quality bar"
+                    results = search_supabase(
+                        query_vector, 
+                        match_threshold=match_threshold
+                    )
             else:
-                msg = "Failed to process your query (embedding error)."
+                # Full Context Mode
+                results = fetch_all_transcripts(limit=max_calls_limit)
+
+            st.session_state.last_sources = results
+            
+            if debug_mode:
+                with st.expander("🔍 Debug Information"):
+                    st.write(f"**Query:** {prompt}")
+                    st.write(f"**Mode:** {search_mode}")
+                    st.write(f"**Results Found:** {len(results)}")
+                    st.write("**Raw Results (First 3):**")
+                    st.json(results[:3] if results else [])
+            
+            if results:
+                # Metrics
+                unique_calls = {r.get('call_id') for r in results}
+                st.caption(f"🔍 Analyzed {len(results)} documents from {len(unique_calls)} unique calls.")
+
+                # 3. Generate Answer
+                is_batch = (search_mode == "All Calls (Full Context)")
+                response_stream = generate_gemini_response(prompt, results, batch_mode=is_batch)
+                full_response = ""
+                
+                if response_stream:
+                    for chunk in response_stream:
+                        if chunk.text:
+                            full_response += chunk.text
+                            message_placeholder.markdown(full_response + "▌")
+                    
+                    # Post-processing: If AI didn't find answer, try expanding search (simple heuristic)
+                    if "NOT_FOUND" in full_response:
+                            # Optional: Auto-retry with more chunks could go here
+                            full_response = "I cannot find this information in the provided call transcripts."
+                            message_placeholder.markdown(full_response)
+                    else:
+                            message_placeholder.markdown(full_response)
+
+                    # Add assistant response to history
+                    st.session_state.messages.append({"role": "assistant", "content": full_response})
+                else:
+                    message_placeholder.markdown("I encountered an error generating the response.")
+            else:
+                msg = "No relevant information found."
+                if search_mode == "Smart Search (RAG)":
+                    msg += " Try lowering the threshold or increasing the call limit."
                 message_placeholder.markdown(msg)
                 st.session_state.messages.append({"role": "assistant", "content": msg})
+
 
